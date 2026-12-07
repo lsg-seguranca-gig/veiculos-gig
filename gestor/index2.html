@@ -170,6 +170,8 @@
 
   <script>
     const API_URL = "/api/gas";
+    const DATA_INICIO_BANCO = "2026-08-17"; // primeira data existente na planilha
+    const DIAS_POR_FATIA = 30;              // consulta em fatias para não estourar timeout/tamanho na Vercel
     let todosRegistros = [];
     let registrosFiltrados = [];
     let currentFetchController = null;
@@ -234,13 +236,18 @@
       let txt;
       if (dataInicio || dataFim) {
         txt = `Período consultado: ${formatarDataISOParaBR(dataInicio) || 'início'} a ${formatarDataISOParaBR(dataFim) || 'hoje'} — ${qtd} registro(s) carregado(s).`;
-        if (limiteAtingido) txt += ' ⚠️ Limite de 5.000 registros atingido: reduza o período para ver todos.';
+        if (limiteAtingido) txt += ' ⚠️ Uma das fatias atingiu o limite de registros; reduza o período para garantir que nada ficou de fora.';
       } else {
         txt = `Sem período informado: exibindo apenas os ${qtd} registros mais recentes. Informe Data Início / Data Fim para consultar o histórico.`;
       }
       el.textContent = txt;
     }
 
+
+    function setLoadingText(txt) {
+      const el = document.getElementById('loadingScreen');
+      if (el) el.textContent = txt;
+    }
 
     function showLoading(show) {
       const el = document.getElementById('loadingScreen');
@@ -407,20 +414,74 @@
       return false;
     }
 
+    // ---- utilitários de data (sempre em UTC para evitar problemas de fuso) ----
+    function isoParaUTC(iso) { const [y, m, d] = iso.split('-').map(Number); return Date.UTC(y, m - 1, d); }
+    function utcParaISO(ms) { return new Date(ms).toISOString().slice(0, 10); }
+    function hojeISO() {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
+    // Divide [inicio, fim] em fatias; devolve da MAIS RECENTE para a mais antiga
+    function gerarFatias(inicio, fim) {
+      const DIA = 86400000;
+      const fatias = [];
+      let fimFatia = isoParaUTC(fim);
+      const ini = isoParaUTC(inicio);
+      while (fimFatia >= ini) {
+        const iniFatia = Math.max(ini, fimFatia - (DIAS_POR_FATIA - 1) * DIA);
+        fatias.push([utcParaISO(iniFatia), utcParaISO(fimFatia)]);
+        fimFatia = iniFatia - DIA;
+      }
+      return fatias;
+    }
+
     async function executarBusca() {
-      const dataInicio = document.getElementById('filterDataInicio').value;
-      const dataFim = document.getElementById('filterDataFim').value;
+      let dataInicio = document.getElementById('filterDataInicio').value;
+      let dataFim = document.getElementById('filterDataFim').value;
 
       if (dataInicio && dataFim && dataInicio > dataFim) {
         alert('A Data Início não pode ser maior que a Data Fim.');
         return;
       }
 
+      // Sem nenhuma data: comportamento rápido (registros mais recentes)
+      if (!dataInicio && !dataFim) {
+        showLoading(true);
+        try {
+          const payload = await buscarNoServidor('', '');
+          todosRegistros = extrairRegistros(payload);
+          atualizarInfoPeriodo('', '', todosRegistros.length, false);
+          aplicarFiltros();
+        } catch (error) {
+          if (error.name !== 'AbortError') alert("Erro na busca: " + error.message);
+        } finally {
+          showLoading(false);
+        }
+        return;
+      }
+
+      if (!dataInicio) dataInicio = DATA_INICIO_BANCO;
+      if (!dataFim) dataFim = hojeISO();
+
+      const fatias = gerarFatias(dataInicio, dataFim);
+      const acumulado = [];
+      const idsVistos = new Set();
+      let limiteAtingido = false;
+
       showLoading(true);
       try {
-        const payload = await buscarNoServidor(dataInicio, dataFim);
-        todosRegistros = extrairRegistros(payload);
-        atualizarInfoPeriodo(dataInicio, dataFim, todosRegistros.length, payload.limiteAtingido === true);
+        for (let i = 0; i < fatias.length; i++) {
+          setLoadingText(`Carregando dados... (${i + 1} de ${fatias.length})`);
+          const payload = await buscarNoServidor(fatias[i][0], fatias[i][1]);
+          if (payload.limiteAtingido) limiteAtingido = true;
+          extrairRegistros(payload).forEach(r => {
+            const id = String(r.id);
+            if (!idsVistos.has(id)) { idsVistos.add(id); acumulado.push(r); }
+          });
+        }
+        todosRegistros = acumulado;
+        atualizarInfoPeriodo(dataInicio, dataFim, todosRegistros.length, limiteAtingido);
         aplicarFiltros();
       } catch (error) {
         if (error.name !== 'AbortError') {
@@ -428,6 +489,7 @@
           alert("Erro na busca: " + error.message);
         }
       } finally {
+        setLoadingText('Carregando dados...');
         showLoading(false);
       }
     }
